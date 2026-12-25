@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+frontend=$(realpath "${1:-../frontend}")
+: "${API_IMAGE:?Specify API_IMAGE}" "${WEB_IMAGE:?Specify WEB_IMAGE}"
+umask 077
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export VERIFY_MAIL="$tmp/maildir"
+mkdir "$VERIFY_MAIL"
+export DEV_MAILDIR="$VERIFY_MAIL/mail/new"
+RUN_UID="$(id -u)"
+RUN_GID="$(id -g)"
+export RUN_UID RUN_GID
+E2E_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+export E2E_PORT
+VERIFY_PASSWORD="$(openssl rand -hex 24)"
+VERIFY_KEY="$(openssl rand -hex 32)"
+VERIFY_SECRET="$(openssl rand -hex 32)"
+export VERIFY_PASSWORD VERIFY_KEY VERIFY_SECRET
+project="verify-$(openssl rand -hex 8)"
+compose() {
+  docker compose -p "$project" --env-file /dev/null -f compose.verify.yaml "$@"
+}
+cleanup() {
+  local result=$?
+  trap - EXIT
+  compose down -v --remove-orphans --timeout 5 || result=1
+  rm -rf "$tmp"
+  exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+for image in "$API_IMAGE" "$WEB_IMAGE"; do
+  docker image inspect --format '{{.Id}}' "$image"
+done
+compose up -d --wait --wait-timeout 90
+origin="http://127.0.0.1:$E2E_PORT"
+curl --fail --silent --show-error --retry 6 --retry-all-errors --retry-delay 1 "$origin/" -o "$tmp/root"
+grep -q 'id="root"' "$tmp/root"
+curl -fsS "$origin/students" | cmp "$tmp/root" -
+for path in /health/live /health/ready /metrics /openapi.json /docs /redoc; do
+  [[ "$(curl -sS -o /dev/null -w '%{http_code}' "$origin$path")" == 404 ]]
+done
+[[ "$(curl -sS -o /dev/null -w '%{http_code}' "$origin/api/me/profile")" == 401 ]]
+compose exec -T api python -c "from urllib.request import urlopen; print(urlopen('http://127.0.0.1:8767/openapi.json',timeout=5).read().decode())" > "$tmp/schema.json"
+echo 'Конфигурация сети, SPA и доступ к API проверены'
+(
+  unset VERIFY_PASSWORD VERIFY_KEY VERIFY_SECRET
+  cd "$frontend"
+  npm run api:check -- "$tmp/schema.json"
+  npm run test:browsers -- "${@:2}"
+)
+compose stop -t 5 api
+[[ "$(curl -sS -o "$tmp/outage" -w '%{http_code}' "$origin/api/me/profile")" == 503 ]]
+grep -q 'временно недоступен' "$tmp/outage"
+curl -fsS "$origin/" | cmp "$tmp/root" -
+echo 'При остановке API кабинет доступен, API отвечает 503'

@@ -1,0 +1,67 @@
+services:
+  db:
+    image: postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: ${VERIFY_PASSWORD:?}
+    networks: [storage]
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "app"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+  migrate:
+    image: ${API_IMAGE:?}
+    command: [alembic, upgrade, head]
+    environment:
+      DATABASE_URL: &db "postgresql+psycopg://app:${VERIFY_PASSWORD:?}@db/app"
+    networks: [storage]
+    depends_on:
+      db: {condition: service_healthy}
+  api:
+    image: ${API_IMAGE:?}
+    user: "${RUN_UID:?}:${RUN_GID:?}"
+    command: [uvicorn, app:create_app, --factory, --host, 0.0.0.0, --port, "8767", --no-access-log]
+    environment:
+      ENVIRONMENT: dev
+      WEB_ORIGIN: "http://127.0.0.1:${E2E_PORT:?}"
+      SECURE_COOKIES: "false"
+      DATABASE_URL: *db
+      STUDENT_DATA_KEY: ${VERIFY_KEY:?}
+      CODE_SECRET: ${VERIFY_SECRET:?}
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - "${VERIFY_MAIL:?}:/srv/.local"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    networks: [web, storage]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8767/health/ready', timeout=2)"]
+      interval: 2s
+      timeout: 4s
+      retries: 20
+  frontend:
+    image: ${WEB_IMAGE:?}
+    networks: [web]
+    read_only: true
+    tmpfs: [/tmp, /data, /config]
+  proxy:
+    image: caddy:2.11.8-alpine@sha256:f6228111e5fafa1a5238258d0858e103f10599b8d1659a146e7726681a002bb9
+    ports:
+      - "127.0.0.1:${E2E_PORT:?}:8080"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    environment:
+      SITE_ADDRESS: ":8080"
+    depends_on:
+      api: {condition: service_healthy}
+      frontend: {condition: service_started}
+    networks: [edge, web]
+networks:
+  edge: {}
+  web: {internal: true}
+  storage: {internal: true}

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${API_IMAGE:?Specify API_IMAGE}" "${WEB_IMAGE:?Specify WEB_IMAGE}"
+umask 077
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GNUPGHOME="$tmp/keys"
+mkdir -m 700 "$GNUPGHOME"
+COMPOSE_PROJECT_NAME="drill-$(openssl rand -hex 8)"
+export COMPOSE_PROJECT_NAME
+export COMPOSE_DISABLE_ENV_FILE=1
+export SITE_HOST=localhost SMTP_HOST=smtp.invalid SMTP_PORT=465 SMTP_USERNAME=test SMTP_SENDER=system@example.org
+SMTP_PASSWORD="$(openssl rand -hex 32)"
+STUDENT_DATA_KEY="$(openssl rand -hex 32)"
+CODE_SECRET="$(openssl rand -hex 32)"
+export SMTP_PASSWORD STUDENT_DATA_KEY CODE_SECRET
+DB_ADMIN_PASSWORD="$(openssl rand -hex 32)"
+DB_RUNTIME_PASSWORD="$(openssl rand -hex 32)"
+DB_OWNER_PASSWORD="$(openssl rand -hex 32)"
+export DB_ADMIN_PASSWORD DB_RUNTIME_PASSWORD DB_OWNER_PASSWORD
+read -r PROXY_NETWORK TRUSTED_PROXY_IP < <(python3 - <<'PYNET'
+import ipaddress, json, subprocess
+ids = subprocess.check_output(["docker", "network", "ls", "-q"], text=True).split()
+networks = json.loads(subprocess.check_output(["docker", "network", "inspect", *ids]))
+used = [ipaddress.ip_network(c["Subnet"]) for n in networks for c in n["IPAM"]["Config"] or [] if c.get("Subnet")]
+free = next(block for block in ipaddress.ip_network("10.173.0.0/16").subnets(new_prefix=28) if not any(block.overlaps(n) for n in used if n.version == 4))
+print(free, free[2])
+PYNET
+)
+export PROXY_NETWORK TRUSTED_PROXY_IP
+export HTTP_BIND=127.0.0.1:0 HTTPS_BIND=127.0.0.1:0
+compose() { docker compose -f compose.yaml "$@"; }
+cleanup() {
+  local result=$?
+  trap - EXIT
+  compose down -v --remove-orphans --timeout 5 || result=1
+  gpgconf --kill gpg-agent || true
+  rm -rf "$tmp"
+  exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+compose config -q
+compose up -d --wait --wait-timeout 90
+./scripts/health
+https_port=$(compose port proxy 443 | cut -d: -f2)
+compose exec -T proxy cat /data/caddy/pki/authorities/local/root.crt > "$tmp/root.crt"
+request() { curl --cacert "$tmp/root.crt" --noproxy localhost -sS --max-time 10 "$@" ; }
+url="https://localhost:$https_port"
+request -f "$url/" -o "$tmp/root"
+grep -q 'id="root"' "$tmp/root"
+[[ "$(request -o /dev/null -w '%{http_code}' "$url/api/me/profile")" == 401 ]]
+[[ "$(request -o /dev/null -w '%{http_code}' "$url/openapi.json")" == 404 ]]
+[[ "$(request -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://untrusted.invalid' "$url/api/sessions")" == 403 ]]
+echo 'TLS, браузерный источник, закрытый API и выпуск приложения в режиме prod проверены'
+sql() { compose exec -T db psql -v ON_ERROR_STOP=1 -At -U postgres -d "$1" -c "$2"; }
+sql app "SET ROLE app_runtime; INSERT INTO accounts (id,email,password_hash,role,name) VALUES (gen_random_uuid(),'fixture@example.org','synthetic','tutor','Тест')"
+[[ "$(sql app "SELECT has_schema_privilege('app_runtime','public','CREATE')")" == f ]]
+[[ "$(sql app "SELECT has_table_privilege('app_runtime','alembic_version','UPDATE')")" == f ]]
+gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Restore test <backup@example.org>' rsa2048 encr 1d
+gpg --batch --export backup@example.org >"$tmp/recipient.gpg"
+dump=$(./scripts/backup "$tmp/recipient.gpg" "$tmp")
+compose exec -T db createdb -U postgres -O app_owner restored
+gpg --batch --decrypt "$dump" | compose exec -T db pg_restore -U postgres --role=app_owner -d restored --exit-on-error --single-transaction --no-owner --no-acl
+check="SELECT id,email,name FROM accounts WHERE email='fixture@example.org'"
+[[ -n "$(sql app "$check")" && "$(sql app "$check")" == "$(sql restored "$check")" ]]
+[[ "$(sql app "SELECT version_num FROM alembic_version")" == "$(sql restored "SELECT version_num FROM alembic_version")" ]]
+echo 'Подтверждена запись от имени приложения без DDL, шифрование копии и восстановление в отдельную базу'

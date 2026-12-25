@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+compose() { docker compose -f compose.yaml "$@"; }
+for service in db api frontend proxy; do
+  container=$(compose ps -q "$service")
+  if [[ -z "$container" ]] || [[ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container")" != @(healthy|running) ]]; then
+    echo "$service недоступен" >&2
+    exit 1
+  fi
+done
+compose exec -T proxy wget -q -T 5 -O /dev/null http://frontend:8080/
+echo 'База и API готовы, прокси видит кабинет'

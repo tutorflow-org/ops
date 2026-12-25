@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+backend=$(realpath "${1:-../backend}")
+frontend=$(realpath "${2:-../frontend}")
+for dir in "$backend" "$frontend"; do
+  test -z "$(git -C "$dir" status --porcelain)" || { echo "Есть несохранённые в Git правки в $dir" >&2; exit 1; }
+  git -C "$dir" log -1 --format='%H %s'
+done
+id=$(openssl rand -hex 8)
+export API_IMAGE="local/api:$id" WEB_IMAGE="local/web:$id"
+cleanup() {
+  docker image rm "$API_IMAGE" "$WEB_IMAGE" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+./scripts/check
+docker build -t "$API_IMAGE" "$backend"
+docker build -t "$WEB_IMAGE" "$frontend"
+./scripts/verify-pair "$frontend"
+./scripts/rehearse
+echo 'Проверены указанные коммиты. Публикация и выкладка не выполнялись.'
