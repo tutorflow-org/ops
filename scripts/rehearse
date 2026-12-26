@@ -58,6 +58,9 @@ sql() { compose exec -T db psql -v ON_ERROR_STOP=1 -At -U postgres -d "$1" -c "$
 sql app "SET ROLE app_runtime; INSERT INTO accounts (id,email,password_hash,role,name) VALUES (gen_random_uuid(),'fixture@example.org','synthetic','tutor','Тест')"
 [[ "$(sql app "SELECT has_schema_privilege('app_runtime','public','CREATE')")" == f ]]
 [[ "$(sql app "SELECT has_table_privilege('app_runtime','alembic_version','UPDATE')")" == f ]]
+compose up -d --force-recreate --no-deps --wait --wait-timeout 90 db
+[[ "$(sql app "SELECT count(*) FROM accounts WHERE email='fixture@example.org'")" == 1 ]]
+echo 'После пересоздания контейнера PostgreSQL запись сохранилась'
 gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Restore test <backup@example.org>' rsa2048 encr 1d
 gpg --batch --export backup@example.org >"$tmp/recipient.gpg"
 dump=$(./scripts/backup "$tmp/recipient.gpg" "$tmp")
