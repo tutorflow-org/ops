@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${VERIFY_PASSWORD:?}
     networks: [storage]
     tmpfs:
-      - /var/lib/postgresql/data
+      - /var/lib/postgresql
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "app", "-d", "app"]
       interval: 1s
