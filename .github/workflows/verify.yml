@@ -1,0 +1,58 @@
+name: Operations
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: Полный SHA коммита backend
+        required: true
+      frontend:
+        description: Полный SHA коммита frontend
+        required: true
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: ./scripts/check
+  candidate:
+    if: github.event_name == 'workflow_dispatch'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Проверить идентификаторы коммитов
+        env:
+          BACKEND: ${{ inputs.backend }}
+          FRONTEND: ${{ inputs.frontend }}
+        run: |
+          [[ "$BACKEND" =~ ^[0-9a-f]{40}$ && "$FRONTEND" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ops
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.repository_owner }}/backend
+          ref: ${{ inputs.backend }}
+          path: backend
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.repository_owner }}/frontend
+          ref: ${{ inputs.frontend }}
+          path: frontend
+          persist-credentials: false
+      - name: Подготовить браузеры
+        working-directory: frontend
+        run: |
+          npm ci
+          npx --no-install playwright install --with-deps chromium firefox webkit
+      - run: ./ops/scripts/test-candidate

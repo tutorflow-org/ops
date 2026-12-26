@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+for script in scripts/* db/*.sh; do
+  bash -n "$script"
+done
+export API_IMAGE=local/check:api WEB_IMAGE=local/check:web
+export SITE_HOST=localhost HTTP_BIND=127.0.0.1:0 HTTPS_BIND=127.0.0.1:0
+export DB_ADMIN_PASSWORD=test DB_OWNER_PASSWORD=test DB_RUNTIME_PASSWORD=test
+export CODE_SECRET=test STUDENT_DATA_KEY=test SMTP_HOST=smtp.invalid SMTP_PORT=465
+export SMTP_USERNAME=test SMTP_PASSWORD=test SMTP_SENDER=system@example.org
+export VERIFY_PASSWORD=test VERIFY_KEY=test VERIFY_SECRET=test VERIFY_MAIL=/tmp RUN_UID=10001 RUN_GID=10001 E2E_PORT=5173
+for file in compose.yaml compose.verify.yaml; do
+  docker compose --env-file /dev/null -f "$file" config --format json | python3 -c '
+import json, sys
+services = json.load(sys.stdin)["services"]
+if {k for k, s in services.items() if s.get("ports")} != {"proxy"}:
+    raise SystemExit("Только прокси может публиковать порты")
+if set(services["db"]["networks"]) != {"storage"}:
+    raise SystemExit("База должна оставаться в сети storage")
+for name in ("proxy", "frontend"):
+    service = services[name]
+    if "storage" in service["networks"] or "DATABASE_URL" in service.get("environment", {}):
+        raise SystemExit(f"{name} получил доступ к хранилищу")
+if services["api"]["depends_on"]["migrate"]["condition"] != "service_completed_successfully":
+    raise SystemExit("Для запуска API обязательны успешные миграции")
+print("Сети, порты и зависимости проверены")
+'
+done
+docker run --rm -e SITE_ADDRESS=localhost -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+  caddy:2.11.8-alpine@sha256:f6228111e5fafa1a5238258d0858e103f10599b8d1659a146e7726681a002bb9 \
+  caddy validate --config /etc/caddy/Caddyfile

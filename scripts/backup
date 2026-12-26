@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+recipient=$(realpath "${1:?Specify a trusted public key file}")
+destination=$(realpath "${2:?Specify an existing destination directory}")
+test -d "$destination"
+cd "$(dirname "$0")/.."
+temp=$(mktemp -d "$destination/.backup-XXXXXXXX")
+trap 'rm -rf "$temp"' EXIT
+file="$destination/$(date -u +%Y%m%dT%H%M%SZ)-$(openssl rand -hex 4).dump.gpg"
+docker compose -f compose.yaml exec -T db pg_dump -U postgres -d app -Fc --no-acl |
+  gpg --no-options --homedir "$temp" --batch --no-tty --no-auto-key-locate \
+      --encrypt --recipient-file "$recipient" --output "$temp/data.gpg"
+mv "$temp/data.gpg" "$file"
+printf '%s\n' "$file"
